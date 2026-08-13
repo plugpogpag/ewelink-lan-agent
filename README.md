@@ -25,12 +25,21 @@ git clone https://github.com/plugpogpag/ewelink-lan-agent.git
 cd ewelink-lan-agent
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -c "import secrets; open('.token','w').write(secrets.token_urlsafe(24))"
-export EWELINK_LAN_TOKEN=$(cat .token)
+python3 -c "import secrets; print('EWELINK_LAN_TOKEN=' + secrets.token_urlsafe(24))" > .env
 .venv/bin/python agent.py
 ```
 
-Token: env `EWELINK_LAN_TOKEN`, file `.env` (`EWELINK_LAN_TOKEN=`), **or** file `.token` next to `agent.py`.
+No `export` needed. The agent reads `.env` on startup. Or copy `.env.example` → `.env` and fill in `EWELINK_LAN_TOKEN`.
+
+Token (first match wins):
+
+1. Process env `EWELINK_LAN_TOKEN`
+2. File `.env` next to `agent.py` (`EWELINK_LAN_TOKEN=...`) — does **not** override an existing env var
+3. File `.token` next to `agent.py` (raw token string)
+
+A leftover `export EWELINK_LAN_TOKEN=...` in the shell wins over `.env`. `unset EWELINK_LAN_TOKEN` before start, or the agent keeps the old value. Restart after changing `.env` / `.token`.
+
+`.env` and `.token` are gitignored. Do not commit them.
 
 If you vendored this folder inside another repo, `cd` into that folder and run the same commands.
 
@@ -118,6 +127,8 @@ Same JSON as `GET /v1/devices`. Sent once on connect, then again whenever mDNS u
 ws://127.0.0.1:18721/v1/ws?token=<token>
 ```
 
+Browsers cannot set `Authorization` on WebSocket, so use `?token=`. Non-browser clients may send `Authorization: Bearer <token>` instead.
+
 Wrong / missing token → HTTP `401` (handshake never upgrades).  
 Not a websocket `Upgrade` → `400` `{ "error": "expected_websocket" }`
 
@@ -164,7 +175,9 @@ No key → `400` · device HTTP fail → `502`
 ## Examples
 
 ```bash
-TOKEN=$(cat .token)
+# same token the agent loaded (.env preferred; else .token)
+TOKEN=$(grep '^EWELINK_LAN_TOKEN=' .env 2>/dev/null | cut -d= -f2-)
+TOKEN=${TOKEN:-$(cat .token)}
 H="Authorization: Bearer $TOKEN"
 
 curl -s -H "$H" http://127.0.0.1:18721/v1/health
@@ -185,7 +198,11 @@ Python:
 ```python
 import json, urllib.request
 
-TOKEN = open(".token").read().strip()
+TOKEN = next(
+    line.split("=", 1)[1].strip()
+    for line in open(".env")
+    if line.startswith("EWELINK_LAN_TOKEN=")
+)
 BASE = "http://127.0.0.1:18721"
 
 def call(method, path, body=None):
@@ -213,7 +230,7 @@ Treat `devicekey` like a password. Do not log or commit it.
 ## Security
 
 - Listens on **localhost only** — do not expose `:18721` to the LAN or internet.
-- Share one Bearer token between agent and **your** client only.
+- Share one Bearer token between agent and **your** client only (the value in `.env` / `.token`).
 - mDNS may fail in containers / sandboxes; HTTP still starts but devices stay empty until discovery works.
 
 ## Tests
@@ -222,7 +239,7 @@ Treat `devicekey` like a password. Do not log or commit it.
 .venv/bin/python -m pytest -v
 ```
 
-Crypto + mDNS TXT parse only (`ewelink_lan.py`). Run `agent.py` on a real home LAN to verify discovery.
+Crypto + mDNS TXT parse (`ewelink_lan.py`) and WebSocket framing (`ws_frames.py`). Run `agent.py` on a real home LAN to verify discovery.
 
 ## Used by
 
