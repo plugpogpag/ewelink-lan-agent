@@ -21,6 +21,7 @@ from ws_frames import ws_accept_key, ws_encode_frame, ws_read_frame
 LOCAL_HOST = "127.0.0.1"
 LOCAL_PORT = 18721
 AUTH_ENV_VAR = "EWELINK_LAN_TOKEN"
+BIND_ENV_VAR = "EWELINK_LAN_BIND"
 MDNS_SERVICE_TYPE = "_ewelink._tcp.local."
 POWCT_UIIDS: Set[int] = {15, 32, 181, 182, 190, 262, 277}
 
@@ -160,6 +161,34 @@ def send_zeroconf(
                 pass
 
     return {"status": status, "body": payload}
+
+
+def apply_command(
+    state: LanAgentState,
+    deviceid: Any,
+    command: Any,
+    data: Any,
+) -> Tuple[int, Dict[str, Any]]:
+    """Run a LAN zeroconf command. Shared by HTTP POST /v1/command and WS /v1/ws."""
+    if not isinstance(deviceid, str) or not isinstance(command, str):
+        return 400, {"error": "invalid_body"}
+    if not isinstance(data, dict):
+        data = {}
+
+    with state.lock:
+        snap = state.snapshots.get(deviceid)
+
+    if not snap or not snap.get("host"):
+        return 404, {"error": "device_not_found"}
+
+    try:
+        result = send_zeroconf(state, snap["host"], command, data, deviceid)
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    except Exception as exc:
+        return 502, {"error": "zeroconf_error", "detail": str(exc)}
+
+    return 200, {"ok": True, "result": result}
 
 
 class EwelinkMdnsListener:
@@ -399,12 +428,40 @@ class LanRequestHandler(BaseHTTPRequestHandler):
                     break
                 if opcode == 0x9:
                     client.send_raw(ws_encode_frame(0xA, payload))
+                    continue
+                if opcode == 0x1:
+                    self._handle_ws_text(client, payload)
         except Exception:
             pass
         finally:
             client.alive = False
             with self.server.state.lock:
                 self.server.state.ws_clients.discard(client)
+
+    def _handle_ws_text(self, client: WsClient, payload: bytes) -> None:
+        try:
+            body = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(body, dict):
+            return
+        if "deviceid" not in body and "command" not in body:
+            return
+
+        status, reply = apply_command(
+            self.server.state,
+            body.get("deviceid"),
+            body.get("command"),
+            body.get("data"),
+        )
+        out = dict(reply)
+        req_id = body.get("id")
+        if req_id is not None:
+            out["id"] = req_id
+        out["ok"] = status == 200
+        client.send_raw(
+            ws_encode_frame(0x1, json.dumps(out, separators=(",", ":")).encode("utf-8"))
+        )
 
     def do_GET(self) -> None:  # type: ignore[override]
         parsed = urlparse(self.path)
@@ -466,45 +523,20 @@ class LanRequestHandler(BaseHTTPRequestHandler):
             return
 
         body = self._read_json_body()
-        deviceid = body.get("deviceid")
-        command = body.get("command")
-        data = body.get("data")
-
-        if not isinstance(deviceid, str) or not isinstance(command, str):
-            self._send_json(400, {"error": "invalid_body"})
-            return
-        if not isinstance(data, dict):
-            data = {}
-
-        with self.server.state.lock:
-            snap = self.server.state.snapshots.get(deviceid)
-
-        if not snap or not snap.get("host"):
-            self._send_json(404, {"error": "device_not_found"})
-            return
-
-        try:
-            result = send_zeroconf(
-                self.server.state,
-                snap["host"],
-                command,
-                data,
-                deviceid,
-            )
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except Exception as exc:
-            self._send_json(502, {"error": "zeroconf_error", "detail": str(exc)})
-            return
-
-        self._send_json(200, {"ok": True, "result": result})
+        status, reply = apply_command(
+            self.server.state,
+            body.get("deviceid"),
+            body.get("command"),
+            body.get("data"),
+        )
+        self._send_json(status, reply)
 
 
 class LanHttpServer(ThreadingHTTPServer):
-    def __init__(self, state: LanAgentState) -> None:
-        super().__init__((LOCAL_HOST, LOCAL_PORT), LanRequestHandler)
+    def __init__(self, state: LanAgentState, bind_host: str = LOCAL_HOST) -> None:
+        super().__init__((bind_host, LOCAL_PORT), LanRequestHandler)
         self.state = state
+        self.bind_host = bind_host
 
 
 def load_dotenv() -> None:
@@ -524,6 +556,11 @@ def load_dotenv() -> None:
         value = value.strip().strip("'").strip('"')
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def load_bind() -> str:
+    raw = (os.environ.get(BIND_ENV_VAR) or "").strip()
+    return raw or LOCAL_HOST
 
 
 def load_token() -> str:
@@ -565,12 +602,18 @@ def start_mdns(state: LanAgentState) -> None:
 
 def main() -> None:
     token = load_token()
+    bind_host = load_bind()
     state = LanAgentState(token=token)
     start_mdns(state)
 
-    server = LanHttpServer(state)
+    server = LanHttpServer(state, bind_host)
     try:
-        print(f"eWeLink LAN agent listening on http://{LOCAL_HOST}:{LOCAL_PORT}")
+        print(f"eWeLink LAN agent listening on http://{bind_host}:{LOCAL_PORT}")
+        if bind_host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                f"WARNING: bound beyond localhost ({BIND_ENV_VAR}={bind_host}). "
+                "Restrict :18721 with a firewall; do not expose it to the internet."
+            )
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down agent...")

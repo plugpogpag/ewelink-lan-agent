@@ -2,11 +2,11 @@
 
 Local HTTP bridge for **eWeLink / SONOFF LAN** (mDNS `_ewelink._tcp` + encrypted `:8081/zeroconf/{cmd}`).
 
-Any client on the same machine can talk to this agent — [eWeLink Monitor](https://github.com/plugpogpag/Vite-React-Ewelink-Monitor), Home Assistant scripts, Node/Python tools, `curl`. The agent does **not** log in to eWeLink cloud.
+Any client that can reach the HTTP port can talk to this agent — [eWeLink Monitor](https://github.com/plugpogpag/Vite-React-Ewelink-Monitor), Home Assistant scripts, Node/Python tools, `curl`. The agent does **not** log in to eWeLink cloud.
 
-Bind: **`127.0.0.1:18721` only**. Port is fixed. Auth: **Bearer token on every HTTP route** (including health). WebSocket: **`?token=`** (browsers cannot set `Authorization` on WS).
+Bind: **`127.0.0.1:18721` by default**. Port is fixed. Set `EWELINK_LAN_BIND=0.0.0.0` (or a LAN IP) to accept clients on another host, e.g. a Raspberry Pi. Auth: **Bearer token on every HTTP route** (including health). WebSocket: **`?token=`** (browsers cannot set `Authorization` on WS).
 
-Thai: Agent บนเครื่องเดียวกับแอปของคุณ + Wi‑Fi เดียวกับอุปกรณ์ — ดูมิเตอร์ / สั่งสวิตช์โดยไม่ผ่าน cloud
+Thai: Agent บนเครื่องเดียวกับแอป หรือ Raspberry Pi ในวง Wi‑Fi เดียวกับอุปกรณ์ — ดูมิเตอร์ / สั่งสวิตช์โดยไม่ผ่าน cloud
 
 ## Not in scope
 
@@ -16,6 +16,7 @@ Not a full [SonoffLAN](https://github.com/AlexxIT/SonoffLAN) clone: no RF, TH cl
 
 - Python 3.10+
 - Same LAN as the devices (mDNS must work)
+- A local **`EWELINK_LAN_TOKEN`** (you generate it — not from eWeLink cloud)
 - Per-device **`devicekey`** (from CoolKit thing list `itemData.devicekey`, or pasted manually)
 
 ## Install & run
@@ -29,7 +30,7 @@ python3 -c "import secrets; print('EWELINK_LAN_TOKEN=' + secrets.token_urlsafe(2
 .venv/bin/python agent.py
 ```
 
-No `export` needed. The agent reads `.env` on startup. Or copy `.env.example` → `.env` and fill in `EWELINK_LAN_TOKEN`.
+No `export` needed. The agent reads `.env` on startup. See [Getting `EWELINK_LAN_TOKEN`](#getting-ewelink_lan_token).
 
 Token (first match wins):
 
@@ -43,18 +44,38 @@ A leftover `export EWELINK_LAN_TOKEN=...` in the shell wins over `.env`. `unset 
 
 If you vendored this folder inside another repo, `cd` into that folder and run the same commands.
 
+### Raspberry Pi (remote Chrome)
+
+Agent and devices must be on the **same LAN**. Prefer ethernet. On Pi OS Lite 64-bit (Python 3.10+):
+
+```bash
+# in .env, same token as eWeLink Monitor → Options → LAN
+EWELINK_LAN_TOKEN=...
+EWELINK_LAN_BIND=0.0.0.0
+```
+
+Then firewall `:18721` to the PC that runs Chrome only, for example:
+
+```bash
+sudo ufw allow from 192.168.1.20 to any port 18721 proto tcp
+```
+
+In the extension, set **โฮสต์ของ agent** to the Pi’s LAN IP (or `raspberrypi.local`) and allow the Chrome permission prompt. Do **not** forward this port to the internet.
+
+24/7 example unit: [`contrib/ewelink-lan-agent.service`](contrib/ewelink-lan-agent.service) (edit `WorkingDirectory` / user, then `systemctl enable --now`).
+
 ## Integration (any system)
 
-1. Start the agent on the **same host** as your app (Chrome extension, HA add-on sidecar, CLI).
+1. Start the agent (same host as the app, or a Pi on the LAN with `EWELINK_LAN_BIND`).
 2. `PUT /v1/keys` with `deviceid` + `devicekey` (+ optional `uiid` for POWCT poke).
-3. Subscribe `ws://127.0.0.1:18721/v1/ws?token=...` for snapshot push (or poll `GET /v1/devices`). Decrypt happens inside the agent.
-4. `POST /v1/command` to toggle / query over LAN.
+3. Subscribe `ws://127.0.0.1:18721/v1/ws?token=...` (or the Pi IP) for snapshot push **and switch commands** (or poll `GET /v1/devices` + `POST /v1/command`). Decrypt happens inside the agent.
+4. Prefer sending `{ id, deviceid, command, data }` on the same WS. `POST /v1/command` remains for `curl` / scripts.
 
 Your app never talks to `:8081` or AES directly.
 
 ```
-your app  --Bearer-->  127.0.0.1:18721  --zeroconf-->  device:8081
-                         (this agent)
+your app  --Bearer-->  :18721 (localhost or Pi)  --zeroconf-->  device:8081
+                                   (this agent)
 ```
 
 ## HTTP API
@@ -121,7 +142,21 @@ Register keys (merge / upsert). Required before decrypt or command.
 
 ### `WS /v1/ws?token=<token>`
 
-Same JSON as `GET /v1/devices`. Sent once on connect, then again whenever mDNS updates a snapshot.
+**Outbound (agent → client):** same JSON as `GET /v1/devices`. Sent once on connect, then again whenever mDNS updates a snapshot.
+
+**Inbound (client → agent):** same body as `POST /v1/command`, plus optional `id` for correlation:
+
+```json
+{ "id": "1", "deviceid": "1000abcdef", "command": "switch", "data": { "switch": "on" } }
+```
+
+Reply (not a snapshot — no `devices` key):
+
+```json
+{ "id": "1", "ok": true, "result": { "status": 200, "body": { "error": 0 } } }
+```
+
+Error: `{ "id": "1", "ok": false, "error": "device_not_found" }` (same codes as HTTP: invalid_body / missing key / zeroconf_error).
 
 ```
 ws://127.0.0.1:18721/v1/ws?token=<token>
@@ -132,7 +167,7 @@ Browsers cannot set `Authorization` on WebSocket, so use `?token=`. Non-browser 
 Wrong / missing token → HTTP `401` (handshake never upgrades).  
 Not a websocket `Upgrade` → `400` `{ "error": "expected_websocket" }`
 
-HTTP `GET /v1/devices` remains for `curl` / scripts.
+HTTP `GET /v1/devices` + `POST /v1/command` remain for `curl` / scripts.
 
 ### `POST /v1/command`
 
@@ -220,6 +255,43 @@ print(call("GET", "/v1/devices"))
 call("POST", "/v1/command", {"deviceid": "...", "command": "switch", "data": {"switch": "on"}})
 ```
 
+## Getting `EWELINK_LAN_TOKEN`
+
+This is **not** from eWeLink / CoolKit. You generate it on this machine. It only authenticates **your app ↔ this agent** (`127.0.0.1:18721`).
+
+Thai: Token นี้สุ่มเองบนเครื่อง ไม่ได้ขอจาก cloud — ใช้ล็อกไม่ให้คนอื่นยิง agent บน localhost
+
+```bash
+python3 -c "import secrets; print('EWELINK_LAN_TOKEN=' + secrets.token_urlsafe(24))" > .env
+```
+
+Or copy `.env.example` → `.env` and put any long random string:
+
+```
+EWELINK_LAN_TOKEN=replace-with-a-long-random-string
+```
+
+Restart the agent after changing it. Then use the **same value** everywhere:
+
+HTTP:
+
+```
+Authorization: Bearer <token>
+```
+
+WebSocket / [eWeLink Monitor](https://github.com/plugpogpag/Vite-React-Ewelink-Monitor) (Options → LAN):
+
+```
+ws://127.0.0.1:18721/v1/ws?token=<same token>
+```
+
+Do not confuse with `devicekey`:
+
+| Value | Source | Purpose |
+|-------|--------|---------|
+| `EWELINK_LAN_TOKEN` | You generate it (`.env` / `.token`) | Lock the local HTTP / WS API |
+| `devicekey` | CoolKit thing list | Decrypt and command the real device |
+
 ## Getting `devicekey`
 
 CoolKit `GET /v2/device/thing` → each `thingList[].itemData.devicekey` (not `apikey`).  
@@ -229,7 +301,7 @@ Treat `devicekey` like a password. Do not log or commit it.
 
 ## Security
 
-- Listens on **localhost only** — do not expose `:18721` to the LAN or internet.
+- Default listen is **localhost only**. `EWELINK_LAN_BIND=0.0.0.0` exposes `:18721` on the LAN — restrict with a firewall to your Chrome PC; **never** expose it to the internet.
 - Share one Bearer token between agent and **your** client only (the value in `.env` / `.token`).
 - mDNS may fail in containers / sandboxes; HTTP still starts but devices stay empty until discovery works.
 
@@ -239,7 +311,7 @@ Treat `devicekey` like a password. Do not log or commit it.
 .venv/bin/python -m pytest -v
 ```
 
-Crypto + mDNS TXT parse (`ewelink_lan.py`) and WebSocket framing (`ws_frames.py`). Run `agent.py` on a real home LAN to verify discovery.
+Crypto + mDNS TXT parse (`ewelink_lan.py`), WebSocket framing (`ws_frames.py`), bind env (`load_bind`), and `apply_command`. Run `agent.py` on a real home LAN to verify discovery.
 
 ## Used by
 

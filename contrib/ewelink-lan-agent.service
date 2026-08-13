@@ -1,0 +1,15 @@
+[Unit]
+Description=eWeLink LAN agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/ewelink-lan-agent
+EnvironmentFile=-/home/pi/ewelink-lan-agent/.env
+ExecStart=/home/pi/ewelink-lan-agent/.venv/bin/python agent.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
