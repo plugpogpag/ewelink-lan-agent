@@ -1,0 +1,465 @@
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Set, Tuple
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from zeroconf import ServiceBrowser, Zeroconf
+
+from ewelink_lan import decrypt_payload, encrypt_payload, parse_mdns_properties
+
+
+LOCAL_HOST = "127.0.0.1"
+LOCAL_PORT = 18721
+AUTH_ENV_VAR = "EWELINK_LAN_TOKEN"
+MDNS_SERVICE_TYPE = "_ewelink._tcp.local."
+POWCT_UIIDS: Set[int] = {15, 32, 181, 182, 190, 262, 277}
+
+
+@dataclass
+class LanAgentState:
+    token: str
+    keys: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    snapshots: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    seq: int = 0
+    powct_started: Set[str] = field(default_factory=set)
+    zeroconf: Optional[Zeroconf] = None
+
+    def next_sequence(self) -> str:
+        with self.lock:
+            self.seq += 1
+            return str(self.seq)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _parse_host(host: str) -> Tuple[str, int]:
+    if ":" in host:
+        name, port_str = host.rsplit(":", 1)
+        try:
+            return name, int(port_str)
+        except ValueError:
+            return name, 8081
+    return host, 8081
+
+
+def send_zeroconf(
+    state: LanAgentState,
+    host: str,
+    command: str,
+    data: Dict[str, Any],
+    deviceid: str,
+) -> Dict[str, Any]:
+    with state.lock:
+        key_info = state.keys.get(deviceid)
+    if not key_info:
+        raise ValueError(f"Missing key for device {deviceid}")
+
+    devicekey = key_info["devicekey"]
+    sequence = state.next_sequence()
+    base_body = {
+        "sequence": sequence,
+        "deviceid": deviceid,
+        "selfApikey": "123",
+        "data": data,
+    }
+    enc = encrypt_payload(data, devicekey)
+    base_body.update(enc)
+
+    body_bytes = json.dumps(base_body, separators=(",", ":")).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+
+    host_name, port = _parse_host(host)
+    path = f"/zeroconf/{command}"
+
+    def _post_once() -> Tuple[int, bytes]:
+        conn = http.client.HTTPConnection(host_name, port, timeout=5)
+        try:
+            conn.request("POST", path, body_bytes, headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    try:
+        status, resp_body = _post_once()
+    except ConnectionResetError:
+        status, resp_body = _post_once()
+
+    if not resp_body:
+        return {"status": status}
+
+    try:
+        payload = json.loads(resp_body.decode("utf-8"))
+    except Exception:
+        payload = None
+
+    # Best-effort decrypt if the device responded with encrypted payload
+    if isinstance(payload, dict):
+        data_b64 = payload.get("data")
+        iv_b64 = payload.get("iv")
+        encrypt_flag = payload.get("encrypt")
+        if encrypt_flag and isinstance(data_b64, str) and isinstance(iv_b64, str):
+            try:
+                decrypted = decrypt_payload(data_b64, iv_b64, devicekey)
+                payload["data"] = decrypted
+            except Exception:
+                pass
+
+    return {"status": status, "body": payload}
+
+
+class EwelinkMdnsListener:
+    def __init__(self, state: LanAgentState) -> None:
+        self.state = state
+
+    def remove_service(self, zeroconf: Zeroconf, service_type: str, name: str) -> None:
+        deviceid = self._deviceid_from_name(name)
+        if not deviceid:
+            return
+        with self.state.lock:
+            snap = self.state.snapshots.get(deviceid)
+            if snap:
+                snap["online"] = False
+                snap["updatedAt"] = _now_ms()
+
+    def add_service(self, zeroconf: Zeroconf, service_type: str, name: str) -> None:
+        self._update_from_service(zeroconf, service_type, name)
+
+    def update_service(self, zeroconf: Zeroconf, service_type: str, name: str) -> None:
+        self._update_from_service(zeroconf, service_type, name)
+
+    def _deviceid_from_name(self, name: str) -> Optional[str]:
+        short = name.split(".", 1)[0]
+        lowered = short.lower()
+        if lowered.startswith("ewelink") and len(short) >= 18:
+            return short[8:18]
+        return None
+
+    def _update_from_service(
+        self, zeroconf: Zeroconf, service_type: str, name: str
+    ) -> None:
+        info = zeroconf.get_service_info(service_type, name)
+        if not info:
+            return
+
+        deviceid = self._deviceid_from_name(name)
+        if not deviceid:
+            return
+
+        host = None
+        if info.addresses:
+            host = socket.inet_ntoa(info.addresses[0])
+
+        props: Dict[str, str] = {}
+        for key, value in info.properties.items():
+            k = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+            if isinstance(value, bytes):
+                props[k] = value.decode("utf-8", errors="ignore")
+            else:
+                props[k] = str(value)
+
+        parsed = parse_mdns_properties(props)
+
+        with self.state.lock:
+            snap = self.state.snapshots.get(deviceid, {}).copy()
+            snap["deviceid"] = deviceid
+            snap["host"] = host or snap.get("host")
+            snap["localtype"] = parsed.get("localtype")
+            snap["seq"] = parsed.get("seq")
+            snap["updatedAt"] = _now_ms()
+            snap["online"] = True
+
+            if (
+                parsed.get("encrypt")
+                and parsed.get("raw")
+                and parsed.get("iv")
+                and deviceid in self.state.keys
+            ):
+                key_info = self.state.keys[deviceid]
+                try:
+                    params = decrypt_payload(
+                        parsed["raw"], parsed["iv"], key_info["devicekey"]
+                    )
+                    snap["params"] = params
+                except Exception:
+                    # Decrypt failed; POWCT devices will be poked separately.
+                    pass
+
+            self.state.snapshots[deviceid] = snap
+
+            key_info = self.state.keys.get(deviceid)
+            if key_info is not None:
+                uiid = key_info.get("uiid")
+                if isinstance(uiid, int) and uiid in POWCT_UIIDS:
+                    self._ensure_powct_poker(deviceid)
+
+    def _ensure_powct_poker(self, deviceid: str) -> None:
+        with self.state.lock:
+            if deviceid in self.state.powct_started:
+                return
+            self.state.powct_started.add(deviceid)
+
+        thread = threading.Thread(
+            target=_powct_poke_loop, args=(self.state, deviceid), daemon=True
+        )
+        thread.start()
+
+
+def _powct_poke_loop(state: LanAgentState, deviceid: str) -> None:
+    # If params still missing after mDNS, sledonline after ~5s; getState ~59s apart.
+    while True:
+        with state.lock:
+            key_info = state.keys.get(deviceid)
+            snap = state.snapshots.get(deviceid)
+
+        if key_info is None or snap is None or not snap.get("host"):
+            return
+
+        if "params" not in snap:
+            time.sleep(5)
+            try:
+                send_zeroconf(
+                    state,
+                    snap["host"],
+                    "sledonline",
+                    {"switch": "on"},
+                    deviceid,
+                )
+            except Exception:
+                pass
+
+        time.sleep(59)
+
+        with state.lock:
+            key_info = state.keys.get(deviceid)
+            snap = state.snapshots.get(deviceid)
+
+        if key_info is None or snap is None or not snap.get("host"):
+            return
+
+        try:
+            send_zeroconf(state, snap["host"], "getState", {}, deviceid)
+        except Exception:
+            # Continue loop; transient LAN errors are expected.
+            pass
+
+
+class LanRequestHandler(BaseHTTPRequestHandler):
+    server: "LanHttpServer"
+
+    def log_message(self, format: str, *args: Any) -> None:  # type: ignore[override]
+        # Keep stdout clean; rely on caller for logging if needed.
+        return
+
+    def _require_auth(self) -> bool:
+        token = self.server.state.token
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            self._send_unauthorized()
+            return False
+        supplied = auth.split(" ", 1)[1]
+        if supplied != token:
+            self._send_unauthorized()
+            return False
+        return True
+
+    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_unauthorized(self) -> None:
+        body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="ewelink-lan"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_not_found(self) -> None:
+        self._send_json(404, {"error": "not_found"})
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length_str = self.headers.get("Content-Length")
+        if not length_str:
+            return {}
+        try:
+            length = int(length_str)
+        except ValueError:
+            return {}
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self) -> None:  # type: ignore[override]
+        if not self._require_auth():
+            return
+
+        if self.path == "/v1/health":
+            self._send_json(200, {"ok": True})
+            return
+
+        if self.path == "/v1/devices":
+            with self.server.state.lock:
+                devices = list(self.server.state.snapshots.values())
+            self._send_json(200, {"devices": devices})
+            return
+
+        self._send_not_found()
+
+    def do_PUT(self) -> None:  # type: ignore[override]
+        if not self._require_auth():
+            return
+
+        if self.path != "/v1/keys":
+            self._send_not_found()
+            return
+
+        body = self._read_json_body()
+        devices = body.get("devices")
+        if not isinstance(devices, list):
+            self._send_json(400, {"error": "invalid_body"})
+            return
+
+        with self.server.state.lock:
+            for item in devices:
+                if not isinstance(item, dict):
+                    continue
+                deviceid = item.get("deviceid")
+                devicekey = item.get("devicekey")
+                if not deviceid or not devicekey:
+                    continue
+                stored: Dict[str, Any] = {"deviceid": deviceid, "devicekey": devicekey}
+                if "uiid" in item:
+                    stored["uiid"] = item["uiid"]
+                if "sledOnline" in item:
+                    stored["sledOnline"] = item["sledOnline"]
+                self.server.state.keys[deviceid] = stored
+        self._send_json(200, {"ok": True})
+
+    def do_POST(self) -> None:  # type: ignore[override]
+        if not self._require_auth():
+            return
+
+        if self.path != "/v1/command":
+            self._send_not_found()
+            return
+
+        body = self._read_json_body()
+        deviceid = body.get("deviceid")
+        command = body.get("command")
+        data = body.get("data")
+
+        if not isinstance(deviceid, str) or not isinstance(command, str):
+            self._send_json(400, {"error": "invalid_body"})
+            return
+        if not isinstance(data, dict):
+            data = {}
+
+        with self.server.state.lock:
+            snap = self.server.state.snapshots.get(deviceid)
+
+        if not snap or not snap.get("host"):
+            self._send_json(404, {"error": "device_not_found"})
+            return
+
+        try:
+            result = send_zeroconf(
+                self.server.state,
+                snap["host"],
+                command,
+                data,
+                deviceid,
+            )
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(502, {"error": "zeroconf_error", "detail": str(exc)})
+            return
+
+        self._send_json(200, {"ok": True, "result": result})
+
+
+class LanHttpServer(ThreadingHTTPServer):
+    def __init__(self, state: LanAgentState) -> None:
+        super().__init__((LOCAL_HOST, LOCAL_PORT), LanRequestHandler)
+        self.state = state
+
+
+def load_token() -> str:
+    token = (os.environ.get(AUTH_ENV_VAR) or "").strip()
+    if token:
+        return token
+
+    token_path = os.path.join(os.path.dirname(__file__), ".token")
+    try:
+        with open(token_path, encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+
+    if token:
+        return token
+
+    raise SystemExit(
+        f"{AUTH_ENV_VAR} or companion/.token is required. "
+        f"Set {AUTH_ENV_VAR} or create {token_path} before starting the agent."
+    )
+
+
+def start_mdns(state: LanAgentState) -> None:
+    try:
+        zeroconf = Zeroconf()
+    except OSError:
+        # ponytail: allow running without mDNS in restricted environments
+        # (containers, sandboxes). HTTP API still works; only discovery is
+        # disabled.
+        state.zeroconf = None
+        return
+
+    state.zeroconf = zeroconf
+    listener = EwelinkMdnsListener(state)
+    ServiceBrowser(zeroconf, MDNS_SERVICE_TYPE, listener)
+
+
+def main() -> None:
+    token = load_token()
+    state = LanAgentState(token=token)
+    start_mdns(state)
+
+    server = LanHttpServer(state)
+    try:
+        print(f"eWeLink LAN agent listening on http://{LOCAL_HOST}:{LOCAL_PORT}")
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down agent...")
+    finally:
+        server.shutdown()
+        server.server_close()
+        if state.zeroconf is not None:
+            state.zeroconf.close()
+
+
+if __name__ == "__main__":
+    main()
+
