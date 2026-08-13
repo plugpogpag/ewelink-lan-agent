@@ -4,7 +4,7 @@ Local HTTP bridge for **eWeLink / SONOFF LAN** (mDNS `_ewelink._tcp` + encrypted
 
 Any client on the same machine can talk to this agent — [eWeLink Monitor](https://github.com/plugpogpag/Vite-React-Ewelink-Monitor), Home Assistant scripts, Node/Python tools, `curl`. The agent does **not** log in to eWeLink cloud.
 
-Bind: **`127.0.0.1:18721` only**. Port is fixed. Auth: **Bearer token on every route** (including health).
+Bind: **`127.0.0.1:18721` only**. Port is fixed. Auth: **Bearer token on every HTTP route** (including health). WebSocket: **`?token=`** (browsers cannot set `Authorization` on WS).
 
 Thai: Agent บนเครื่องเดียวกับแอปของคุณ + Wi‑Fi เดียวกับอุปกรณ์ — ดูมิเตอร์ / สั่งสวิตช์โดยไม่ผ่าน cloud
 
@@ -30,7 +30,7 @@ export EWELINK_LAN_TOKEN=$(cat .token)
 .venv/bin/python agent.py
 ```
 
-Token: env `EWELINK_LAN_TOKEN` **or** file `.token` next to `agent.py`.
+Token: env `EWELINK_LAN_TOKEN`, file `.env` (`EWELINK_LAN_TOKEN=`), **or** file `.token` next to `agent.py`.
 
 If you vendored this folder inside another repo, `cd` into that folder and run the same commands.
 
@@ -38,7 +38,7 @@ If you vendored this folder inside another repo, `cd` into that folder and run t
 
 1. Start the agent on the **same host** as your app (Chrome extension, HA add-on sidecar, CLI).
 2. `PUT /v1/keys` with `deviceid` + `devicekey` (+ optional `uiid` for POWCT poke).
-3. Poll `GET /v1/devices` (~1–2 s) for snapshots. Decrypt happens inside the agent.
+3. Subscribe `ws://127.0.0.1:18721/v1/ws?token=...` for snapshot push (or poll `GET /v1/devices`). Decrypt happens inside the agent.
 4. `POST /v1/command` to toggle / query over LAN.
 
 Your app never talks to `:8081` or AES directly.
@@ -109,6 +109,19 @@ Register keys (merge / upsert). Required before decrypt or command.
 - `params` only after a successful decrypt (key must be registered)
 - `online: false` when mDNS disappears
 - Treat snapshot as **stale** if `now - updatedAt` > ~10 s (clients often use 10 000 ms)
+
+### `WS /v1/ws?token=<token>`
+
+Same JSON as `GET /v1/devices`. Sent once on connect, then again whenever mDNS updates a snapshot.
+
+```
+ws://127.0.0.1:18721/v1/ws?token=<token>
+```
+
+Wrong / missing token → HTTP `401` (handshake never upgrades).  
+Not a websocket `Upgrade` → `400` `{ "error": "expected_websocket" }`
+
+HTTP `GET /v1/devices` remains for `curl` / scripts.
 
 ### `POST /v1/command`
 

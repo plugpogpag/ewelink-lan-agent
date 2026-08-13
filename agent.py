@@ -7,13 +7,15 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, BinaryIO, Dict, Optional, Set, Tuple
+from urllib.parse import parse_qs, urlparse
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from zeroconf import ServiceBrowser, Zeroconf
 
 from ewelink_lan import decrypt_payload, encrypt_payload, parse_mdns_properties
+from ws_frames import ws_accept_key, ws_encode_frame, ws_read_frame
 
 
 LOCAL_HOST = "127.0.0.1"
@@ -21,6 +23,25 @@ LOCAL_PORT = 18721
 AUTH_ENV_VAR = "EWELINK_LAN_TOKEN"
 MDNS_SERVICE_TYPE = "_ewelink._tcp.local."
 POWCT_UIIDS: Set[int] = {15, 32, 181, 182, 190, 262, 277}
+
+
+class WsClient:
+    def __init__(self, wfile: BinaryIO) -> None:
+        self.wfile = wfile
+        self.lock = threading.Lock()
+        self.alive = True
+
+    def send_raw(self, frame: bytes) -> bool:
+        with self.lock:
+            if not self.alive:
+                return False
+            try:
+                self.wfile.write(frame)
+                self.wfile.flush()
+                return True
+            except Exception:
+                self.alive = False
+                return False
 
 
 @dataclass
@@ -32,6 +53,7 @@ class LanAgentState:
     seq: int = 0
     powct_started: Set[str] = field(default_factory=set)
     zeroconf: Optional[Zeroconf] = None
+    ws_clients: Set[WsClient] = field(default_factory=set)
 
     def next_sequence(self) -> str:
         with self.lock:
@@ -41,6 +63,27 @@ class LanAgentState:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def snapshot_devices_payload(state: LanAgentState) -> bytes:
+    with state.lock:
+        devices = list(state.snapshots.values())
+    return json.dumps({"devices": devices}, separators=(",", ":")).encode("utf-8")
+
+
+def broadcast_devices(state: LanAgentState) -> None:
+    frame = ws_encode_frame(0x1, snapshot_devices_payload(state))
+    with state.lock:
+        clients = list(state.ws_clients)
+    dead: list[WsClient] = []
+    for client in clients:
+        if not client.send_raw(frame):
+            dead.append(client)
+    if not dead:
+        return
+    with state.lock:
+        for client in dead:
+            state.ws_clients.discard(client)
 
 
 def _parse_host(host: str) -> Tuple[str, int]:
@@ -132,6 +175,11 @@ class EwelinkMdnsListener:
             if snap:
                 snap["online"] = False
                 snap["updatedAt"] = _now_ms()
+                changed = True
+            else:
+                changed = False
+        if changed:
+            broadcast_devices(self.state)
 
     def add_service(self, zeroconf: Zeroconf, service_type: str, name: str) -> None:
         self._update_from_service(zeroconf, service_type, name)
@@ -199,10 +247,15 @@ class EwelinkMdnsListener:
             self.state.snapshots[deviceid] = snap
 
             key_info = self.state.keys.get(deviceid)
-            if key_info is not None:
-                uiid = key_info.get("uiid")
-                if isinstance(uiid, int) and uiid in POWCT_UIIDS:
-                    self._ensure_powct_poker(deviceid)
+            start_poker = (
+                key_info is not None
+                and isinstance(key_info.get("uiid"), int)
+                and key_info.get("uiid") in POWCT_UIIDS
+            )
+
+        if start_poker:
+            self._ensure_powct_poker(deviceid)
+        broadcast_devices(self.state)
 
     def _ensure_powct_poker(self, deviceid: str) -> None:
         with self.state.lock:
@@ -310,15 +363,63 @@ class LanRequestHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def _ws_token(self, parsed_query: str) -> str:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            return auth.split(" ", 1)[1]
+        tokens = parse_qs(parsed_query).get("token") or []
+        return tokens[0] if tokens else ""
+
+    def _handle_websocket(self, parsed_query: str) -> None:
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            self._send_json(400, {"error": "expected_websocket"})
+            return
+        if self._ws_token(parsed_query) != self.server.state.token:
+            self._send_unauthorized()
+            return
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not key:
+            self._send_json(400, {"error": "invalid_ws"})
+            return
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", ws_accept_key(key))
+        self.end_headers()
+
+        client = WsClient(self.wfile)
+        with self.server.state.lock:
+            self.server.state.ws_clients.add(client)
+        try:
+            client.send_raw(ws_encode_frame(0x1, snapshot_devices_payload(self.server.state)))
+            while True:
+                opcode, payload = ws_read_frame(self.rfile)
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    client.send_raw(ws_encode_frame(0xA, payload))
+        except Exception:
+            pass
+        finally:
+            client.alive = False
+            with self.server.state.lock:
+                self.server.state.ws_clients.discard(client)
+
     def do_GET(self) -> None:  # type: ignore[override]
+        parsed = urlparse(self.path)
+        if parsed.path == "/v1/ws":
+            self._handle_websocket(parsed.query)
+            return
+
         if not self._require_auth():
             return
 
-        if self.path == "/v1/health":
+        if parsed.path == "/v1/health":
             self._send_json(200, {"ok": True})
             return
 
-        if self.path == "/v1/devices":
+        if parsed.path == "/v1/devices":
             with self.server.state.lock:
                 devices = list(self.server.state.snapshots.values())
             self._send_json(200, {"devices": devices})
@@ -406,7 +507,27 @@ class LanHttpServer(ThreadingHTTPServer):
         self.state = state
 
 
+def load_dotenv() -> None:
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    try:
+        with open(env_path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def load_token() -> str:
+    load_dotenv()
     token = (os.environ.get(AUTH_ENV_VAR) or "").strip()
     if token:
         return token
@@ -422,8 +543,8 @@ def load_token() -> str:
         return token
 
     raise SystemExit(
-        f"{AUTH_ENV_VAR} or companion/.token is required. "
-        f"Set {AUTH_ENV_VAR} or create {token_path} before starting the agent."
+        f"{AUTH_ENV_VAR}, .env, or .token is required. "
+        f"Set {AUTH_ENV_VAR} or create .env / {token_path} before starting the agent."
     )
 
 
