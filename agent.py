@@ -572,6 +572,7 @@ class LanRequestHandler(BaseHTTPRequestHandler):
                 if "sledOnline" in item:
                     stored["sledOnline"] = item["sledOnline"]
                 self.server.state.keys[deviceid] = stored
+            save_keys(self.server.state.keys)
         self._send_json(200, {"ok": True})
 
     def do_POST(self) -> None:  # type: ignore[override]
@@ -616,6 +617,35 @@ def load_dotenv() -> None:
         value = value.strip().strip("'").strip('"')
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+KEYS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".devicekeys.json")
+
+
+def save_keys(keys: Dict[str, Dict[str, Any]]) -> None:
+    """Persist registered devicekeys (mode 600) so a restart keeps them."""
+    tmp = KEYS_PATH + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"devices": list(keys.values())}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, KEYS_PATH)
+    except OSError as exc:
+        print(f"WARNING: could not save devicekeys: {exc}")
+
+
+def load_keys() -> Dict[str, Dict[str, Any]]:
+    try:
+        with open(KEYS_PATH, encoding="utf-8") as f:
+            devices = json.load(f).get("devices", [])
+    except (OSError, ValueError):
+        return {}
+    keys: Dict[str, Dict[str, Any]] = {}
+    for item in devices:
+        if isinstance(item, dict) and item.get("deviceid") and item.get("devicekey"):
+            keys[item["deviceid"]] = item
+    return keys
 
 
 def load_bind() -> str:
@@ -664,6 +694,9 @@ def main() -> None:
     token = load_token()
     bind_host = load_bind()
     state = LanAgentState(token=token)
+    state.keys = load_keys()
+    if state.keys:
+        print(f"Loaded {len(state.keys)} devicekeys from {KEYS_PATH}")
     start_mdns(state)
 
     server = LanHttpServer(state, bind_host)
