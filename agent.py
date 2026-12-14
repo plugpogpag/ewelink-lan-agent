@@ -55,6 +55,8 @@ class LanAgentState:
     powct_started: Set[str] = field(default_factory=set)
     zeroconf: Optional[Zeroconf] = None
     ws_clients: Set[WsClient] = field(default_factory=set)
+    # Bumped on mDNS remove; cleared on add. In-flight probes ignore stale gens.
+    mdns_gone_gen: Dict[str, int] = field(default_factory=dict)
 
     def next_sequence(self) -> str:
         with self.lock:
@@ -191,6 +193,52 @@ def apply_command(
     return 200, {"ok": True, "result": result}
 
 
+def _zeroconf_probe_alive(result: Dict[str, Any]) -> bool:
+    """True when the device returned a Sonoff zeroconf success body."""
+    body = result.get("body")
+    return isinstance(body, dict) and body.get("error") == 0
+
+
+def _apply_mdns_gone_result(
+    state: LanAgentState,
+    deviceid: str,
+    generation: int,
+    alive: bool,
+    params: Optional[Dict[str, Any]] = None,
+) -> None:
+    with state.lock:
+        if state.mdns_gone_gen.get(deviceid) != generation:
+            return
+        snap = state.snapshots.get(deviceid)
+        if not snap:
+            return
+        snap["online"] = alive
+        snap["updatedAt"] = _now_ms()
+        if alive and isinstance(params, dict):
+            snap["params"] = params
+    broadcast_devices(state)
+
+
+def _probe_after_mdns_gone(
+    state: LanAgentState,
+    deviceid: str,
+    host: str,
+    generation: int,
+) -> None:
+    # Sleepy wall switches often drop mDNS while :8081 still answers.
+    alive = False
+    params: Optional[Dict[str, Any]] = None
+    try:
+        result = send_zeroconf(state, host, "getState", {}, deviceid)
+        alive = _zeroconf_probe_alive(result)
+        body = result.get("body")
+        if alive and isinstance(body, dict) and isinstance(body.get("data"), dict):
+            params = body["data"]
+    except Exception:
+        alive = False
+    _apply_mdns_gone_result(state, deviceid, generation, alive, params)
+
+
 class EwelinkMdnsListener:
     def __init__(self, state: LanAgentState) -> None:
         self.state = state
@@ -201,14 +249,24 @@ class EwelinkMdnsListener:
             return
         with self.state.lock:
             snap = self.state.snapshots.get(deviceid)
-            if snap:
-                snap["online"] = False
-                snap["updatedAt"] = _now_ms()
-                changed = True
-            else:
-                changed = False
-        if changed:
-            broadcast_devices(self.state)
+            if not snap:
+                return
+            host = snap.get("host")
+            has_key = deviceid in self.state.keys
+            generation = self.state.mdns_gone_gen.get(deviceid, 0) + 1
+            self.state.mdns_gone_gen[deviceid] = generation
+
+        if isinstance(host, str) and host and has_key:
+            # Keep current online until probe finishes (avoid false offline flicker).
+            thread = threading.Thread(
+                target=_probe_after_mdns_gone,
+                args=(self.state, deviceid, host, generation),
+                daemon=True,
+            )
+            thread.start()
+            return
+
+        _apply_mdns_gone_result(self.state, deviceid, generation, False)
 
     def add_service(self, zeroconf: Zeroconf, service_type: str, name: str) -> None:
         self._update_from_service(zeroconf, service_type, name)
@@ -249,6 +307,8 @@ class EwelinkMdnsListener:
         parsed = parse_mdns_properties(props)
 
         with self.state.lock:
+            # Cancel in-flight offline probes for this device.
+            self.state.mdns_gone_gen.pop(deviceid, None)
             snap = self.state.snapshots.get(deviceid, {}).copy()
             snap["deviceid"] = deviceid
             snap["host"] = host or snap.get("host")
