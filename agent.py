@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import os
@@ -62,6 +63,11 @@ class LanAgentState:
         with self.lock:
             self.seq += 1
             return str(self.seq)
+
+
+def _token_ok(supplied: str, expected: str) -> bool:
+    """Constant-time token check (avoids timing leaks)."""
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _now_ms() -> int:
@@ -411,7 +417,7 @@ class LanRequestHandler(BaseHTTPRequestHandler):
             self._send_unauthorized()
             return False
         supplied = auth.split(" ", 1)[1]
-        if supplied != token:
+        if not _token_ok(supplied, token):
             self._send_unauthorized()
             return False
         return True
@@ -463,7 +469,7 @@ class LanRequestHandler(BaseHTTPRequestHandler):
         if self.headers.get("Upgrade", "").lower() != "websocket":
             self._send_json(400, {"error": "expected_websocket"})
             return
-        if self._ws_token(parsed_query) != self.server.state.token:
+        if not _token_ok(self._ws_token(parsed_query), self.server.state.token):
             self._send_unauthorized()
             return
         key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
