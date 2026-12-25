@@ -156,7 +156,7 @@ Reply (not a snapshot — no `devices` key):
 { "id": "1", "ok": true, "result": { "status": 200, "body": { "error": 0 } } }
 ```
 
-Error: `{ "id": "1", "ok": false, "error": "device_not_found" }` (same codes as HTTP: invalid_body / missing key / zeroconf_error).
+Error: `{ "id": "1", "ok": false, "error": "device_not_found" }` (same codes as HTTP: invalid_body / missing key / zeroconf_error / device_rejected).
 
 ```
 ws://127.0.0.1:18721/v1/ws?token=<token>
@@ -205,7 +205,7 @@ Multi-outlet:
 
 `200` `{ "ok": true, "result": { "status": 200, "body": { ... } } }`  
 No host yet → `404` `{ "error": "device_not_found" }`  
-No key → `400` · device HTTP fail → `502`
+No key → `400` · device HTTP fail → `502` · device refuses the command → `502` `{ "error": "device_rejected", "result": { ... } }`
 
 ## Examples
 

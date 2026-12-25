@@ -196,6 +196,11 @@ def apply_command(
     except Exception as exc:
         return 502, {"error": "zeroconf_error", "detail": str(exc)}
 
+    # Devices refuse with an HTTP error, or with HTTP 200 and a non-zero body error.
+    body = result.get("body")
+    if result["status"] >= 400 or (isinstance(body, dict) and body.get("error")):
+        return 502, {"error": "device_rejected", "result": result}
+
     return 200, {"ok": True, "result": result}
 
 

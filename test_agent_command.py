@@ -54,3 +54,18 @@ def test_apply_command_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
     status, body = apply_command(state, "dev1", "switch", {"switch": "on"})
     assert status == 400
     assert "Missing key" in body["error"]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"status": 200, "body": {"error": 400}}, {"status": 500, "body": None}, {"status": 500}],
+)
+def test_apply_command_device_rejected(
+    monkeypatch: pytest.MonkeyPatch, result: Dict[str, Any]
+) -> None:
+    state = LanAgentState(token="t")
+    state.snapshots["dev1"] = {"deviceid": "dev1", "host": "192.168.1.8"}
+    monkeypatch.setattr("agent.send_zeroconf", lambda *_a, **_k: result)
+    status, body = apply_command(state, "dev1", "switch", {"switch": "on"})
+    assert status == 502
+    assert body == {"error": "device_rejected", "result": result}
